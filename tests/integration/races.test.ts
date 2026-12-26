@@ -585,4 +585,26 @@ describe.skipIf(!hasInfra)('G1 integration and race tests', () => {
     expect(secondOffer.riderId).toBe(r2.id);
     await assertInvariants();
   });
+
+  it('never offers an order to a rider silent for over 60 seconds', async () => {
+    const actors = await seedActors(2, 1, 1, 2);
+    const [silentRider, activeRider] = actors.riders as [
+      { id: string; token: string; capacity: number },
+      { id: string; token: string; capacity: number },
+    ];
+    const rest = actors.restaurants[0]!;
+    const cust = actors.customers[0]!;
+
+    await locationStore.ping(silentRider.id, { lat: 23.67, lng: 86.15 }, new Date(Date.now() - 65_000));
+    const order = await seedAndReadyOrder(cust.token, rest.id, rest.token);
+
+    const noOffer = await dispatchService.dispatch(order.id, false);
+    expect(noOffer.offered).toBe(false);
+
+    await locationStore.ping(activeRider.id, { lat: 23.672, lng: 86.152 }, new Date());
+    const offer = await dispatchService.dispatch(order.id, false);
+    expect(offer.offered).toBe(true);
+    expect(offer.riderId).toBe(activeRider.id);
+    await assertInvariants();
+  });
 });
