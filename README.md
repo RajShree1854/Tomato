@@ -5,6 +5,7 @@ Order dispatch and live tracking backend built with Node.js 24, TypeScript, Fast
 - **Live API:** https://tomato-production-05104510.up.railway.app
 - **Health check:** https://tomato-production-05104510.up.railway.app/health
 - **OpenAPI Docs:** https://tomato-production-05104510.up.railway.app/docs
+- **Architecture & trade-offs:** [ARCHITECTURE.md](ARCHITECTURE.md)
 
 ## Verified `--eval` Load Test (Live Deployment)
 
@@ -28,6 +29,49 @@ Order dispatch and live tracking backend built with Node.js 24, TypeScript, Fast
   "result": "PASS"
 }
 ```
+
+## Feature Status
+
+| Area | Status | Notes |
+| --- | --- | --- |
+| M1 Auth, roles, validation, uniform errors | Done | HS256 JWT (24h), bcrypt, Zod, `{ error: { code, message, request_id } }` |
+| M2 State machine & idempotency | Done | Single transition table, `409 ILLEGAL_TRANSITION`, `422 IDEMPOTENCY_KEY_REUSED` |
+| M3 Rider locations & offline detection | Done | Redis GEO + Lua atomic sweeper, zero SQL writes per ping, 60s offline cutoff |
+| M4 Async queue dispatch & concurrency | Done | BullMQ worker + 5s reconciler, slot reservation, 30s expiry, zero double assignments |
+| M5 Live SSE tracking & ETA | Done | Subscribe-before-snapshot buffering, 15s heartbeat, live ETA updates |
+| M6 Signed payment webhook | Done | Raw-body HMAC-SHA256 verification, 300s skew check, replay protection (`409` or `200`) |
+| M7 AI support & delay classification | Done | Read-only tools (`get_order`, `get_order_timeline`, `get_rider_position`), 9 delay rules, `source: "rules"` fallback |
+| G1 Race tests & CI | Done | `tests/integration/races.test.ts` (all 8 cases) + `.github/workflows/ci.yml` |
+| G2 Load simulator | Done | `npm run simulate` and `--eval` passing live |
+| Bonus: Rate limiting | Done | Redis Lua fixed-window limits (per user ID, login per IP) |
+| Bonus: Surge-aware assignment | Done | 0.02-degree grid zones, radius widening, auto-batching, `/api/admin/surge` |
+| Bonus: Order batching | Done | All 6 valid stop sequences for 2 un-picked-up orders, gated by `BATCHING_ENABLED` |
+| Optional Leaflet ops map | Not built | Frontend is optional per brief |
+| Optional delay-note classifier route | Not built | Extra outside required API contract |
+
+## Test Logins & Getting Tokens
+
+No static demo credentials are committed to the repository. Obtain tokens in either of two ways:
+
+1. **Automated eval hook** (enabled on the live deployment via `ENABLE_EVAL_HOOKS=true`):
+   ```bash
+   curl -X POST https://tomato-production-05104510.up.railway.app/api/eval/actors \
+     -H "Content-Type: application/json" \
+     -d '{"riders":2,"restaurants":1,"customers":1,"near":{"lat":23.67,"lng":86.15},"rider_capacity":2}'
+   ```
+   Returns ready-to-use `id` and `token` values for riders, restaurants, and customers.
+
+2. **Public registration & login** (`customer`, `restaurant`, `rider`; `admin` registration is forbidden):
+   - `POST /api/auth/register` (restaurants must include `lat` and `lng`; riders start with `capacity = 2`)
+   - `POST /api/auth/login`
+   - Admin accounts are seeded only from `ADMIN_EMAIL` and `ADMIN_PASSWORD` environment variables (never hardcoded).
+
+3. **Payment webhook signing** on the live deployment uses the brief's test secret `whsec_aiopen_r2_test` with header `X-Signature: t=<unix seconds>,v1=<hex HMAC-SHA256(secret, "<t>.<raw body>")>`.
+
+## AI Usage Log
+
+- **Development assistance:** Used an AI coding assistant (Antigravity) during implementation, debugging, refactoring (`GEOPOS` optimization, 2s surge cache, deduplicated reconciler enqueueing, simulator scoping), test generation, and documentation (`README.md`, `ARCHITECTURE.md`). All generated code was typechecked, built, tested against real Postgres and Redis (including all G1 race tests), and verified against the live Railway deployment with the 300-order `--eval` simulator.
+- **Runtime AI inside the product:** `POST /api/support/ask` supports any OpenAI-compatible tool-calling model via `LLM_API_KEY` / `LLM_BASE_URL` / `LLM_MODEL` using three read-only tools (`get_order`, `get_order_timeline`, `get_rider_position`). Facts (`status`, `eta_seconds`, `delay`) always come from code, contradicting replies are discarded, and without `LLM_API_KEY` the endpoint answers deterministically with `source: "rules"`.
 
 ## Architecture
 
