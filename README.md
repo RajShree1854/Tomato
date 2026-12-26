@@ -1,0 +1,117 @@
+# Tomato Live
+
+Order dispatch and live tracking backend built with Node.js 24, TypeScript, Fastify 5, PostgreSQL 17, Redis 7, and BullMQ.
+
+## Architecture
+
+- `api` (`src/api.ts`): HTTP handlers, JWT auth (HS256, 24h), rate limiting, raw-body HMAC webhook verification, SSE live tracking, AI support, OpenAPI docs at `/docs`, and `/health`.
+- `worker` (`src/worker.ts`): BullMQ consumer for dispatch and 30s offer expiry, plus non-overlapping 5s reconciler and offline sweeper loops. HTTP handlers never dispatch directly; they commit to Postgres and enqueue jobs.
+- PostgreSQL is the source of truth (`orders`, `offers`, `riders`, `payment_events`, `order_events`). Row locks (`order` -> `rider` -> `offer`), conditional capacity updates, `CHECK (active_count + reserved_count <= capacity)`, and the partial unique index `one_live_offer` guarantee zero double assignments and zero over-capacity riders.
+- Redis stores live positions (`riders:geo`, `riders:seen`, `rider:{id}:pos`, `rider:{id}:orders`), cached order tracking metadata, rate-limit counters, BullMQ queues, and pub/sub channels (`order:{id}`).
+
+## Modules
+
+```text
+src/
+  modules/
+    admin/     delay reports, zone surge, stats
+    auth/      register, login, admin seeding
+    dispatch/  nearest & batching rankers, surge, dispatch worker, offers
+    eval/      POST /api/eval/actors (gated by ENABLE_EVAL_HOOKS=true)
+    orders/    state machine table, idempotent creation, transitions
+    payments/  raw-body HMAC-SHA256 webhook verification & replay protection
+    riders/    Redis & in-memory LocationStore, pings, route planning
+    support/   delay classifier, OpenAI-compatible tool-calling adapter, rules fallback
+    tracking/  ETA calculator, shared pub/sub TrackingHub, SSE endpoint
+  shared/      config, db, redis, queue, migrate, geo, auth, rateLimit, errors, timeout
+migrations/    001_init.sql
+scripts/       simulate.ts
+tests/         unit tests + integration/races.test.ts (real Postgres + Redis)
+```
+
+## Quick Start
+
+1. Copy `.env.example` to `.env` and populate `POSTGRES_PASSWORD`, `JWT_SECRET`, and `WEBHOOK_SECRET`.
+2. Start services:
+
+```bash
+docker compose up --build
+```
+
+3. Run migrations automatically on startup or explicitly:
+
+```bash
+npm run migrate
+```
+
+4. Interactive OpenAPI docs: `http://localhost:3000/docs`
+5. Health check: `http://localhost:3000/health`
+
+## Environment Variables
+
+| Variable | Required | Default | Purpose |
+| --- | --- | --- | --- |
+| `DATABASE_URL` | Yes | - | PostgreSQL connection URL |
+| `REDIS_URL` | Yes | - | Redis connection URL |
+| `JWT_SECRET` | Yes | - | HS256 signing secret (min 16 chars) |
+| `WEBHOOK_SECRET` | Yes | - | Payment webhook HMAC-SHA256 secret |
+| `WEBHOOK_REPLAY_STATUS` | No | `409` | HTTP status returned on duplicate webhook event ID (`409` or `200`) |
+| `ENABLE_EVAL_HOOKS` | No | `false` | Enables `POST /api/eval/actors` |
+| `BATCHING_ENABLED` | No | `false` | Enables order batching globally (also activates automatically in surge zones) |
+| `ADMIN_EMAIL` / `ADMIN_PASSWORD` | No | - | Optional bootstrap admin account seeded on API startup |
+| `LLM_API_KEY` | No | - | Enables tool-calling LLM wording for `/api/support/ask` (falls back to deterministic rules otherwise) |
+| `LLM_BASE_URL` | No | `https://api.openai.com/v1` | OpenAI-compatible base URL |
+| `LLM_MODEL` | No | `gpt-4o-mini` | Model name for support wording |
+| `CORS_ORIGIN` | No | `http://localhost:3000` | Comma-separated allowed origins |
+| `OFFER_TTL_SECONDS` | No | `30` | Pending offer expiry window |
+| `OFFLINE_THRESHOLD_SECONDS` | No | `60` | Rider silent cutoff for dispatch eligibility |
+| `REVOKE_OFFLINE_SECONDS` | No | `120` | Silent cutoff for revoking assigned un-picked-up orders |
+| `RATE_LIMIT_*_PER_MIN` | No | `30/300/10/10` | Per-minute limits for location, orders, support, login |
+
+## SSE Tracking Channel
+
+Connect to `GET /api/orders/:id/track` with `Authorization: Bearer <token>` (or `?token=<jwt>`, redacted from logs).
+
+The server subscribes to Redis `order:{id}` before loading the Postgres snapshot, buffers live events during the snapshot read, emits `snapshot`, flushes buffered events, streams `status`, `rider_location`, and `eta`, and emits `heartbeat` every 15 seconds.
+
+## Key Design Decisions & Assumptions
+
+- Postgres owns assignment truth; Redis GEO only proposes candidates.
+- Rider slots are reserved at offer creation time (`reserved_count`), moved to `active_count` on accept, and freed via one shared `releaseOffer` / `revokeAssignment` path.
+- `REMOVE_STALE_LUA` removes offline riders from `riders:geo` and `riders:seen` atomically while expiring `rider:{id}:pos` after 600s so the 2-minute offline revocation check still reads the exact last ping timestamp.
+- Replayed webhooks default to `409` and can be switched to `200` via `WEBHOOK_REPLAY_STATUS`.
+- `POST /api/orders` accepts `restaurant_id` or `restaurantId`; empty/omitted `items` default `total` to `100`.
+- Public registration forbids `admin`; riders start with `capacity = 2`.
+- Surge zones group coordinates into 0.02-degree grid cells; when `waiting_orders > free_slots`, search radii widen (`5, 8, 12` km) and batching activates.
+- `BatchingRanker` evaluates all 6 valid stop permutations for 2 un-picked-up orders when restaurants are within 300 m, drops within 1.5 km, and added travel time is under 8 minutes.
+- AI support always returns `status`, `eta_seconds`, and `delay` from code and falls back to `source: "rules"` if no key is configured, the LLM fails, or the answer contradicts the database status.
+
+## Testing & Simulator
+
+```bash
+npm run typecheck
+npm run build
+npm test
+```
+
+`tests/integration/races.test.ts` runs all concurrency and end-to-end checks against real Postgres and Redis when `DATABASE_URL` and `REDIS_URL` are configured (including in `.github/workflows/ci.yml`).
+
+Run the load simulator against a live API + worker:
+
+```bash
+WEBHOOK_SECRET=<secret> DATABASE_URL=<postgres-url> npm run simulate
+WEBHOOK_SECRET=<secret> DATABASE_URL=<postgres-url> npm run simulate -- --eval --url=https://your-host
+```
+
+## SQL Invariant Queries
+
+```sql
+SELECT order_id FROM offers
+WHERE status IN ('PENDING', 'ACCEPTED')
+GROUP BY order_id HAVING count(*) > 1;
+
+SELECT r.user_id FROM riders r
+JOIN orders o ON o.rider_id = r.user_id
+WHERE o.status IN ('READY', 'PICKED_UP')
+GROUP BY r.user_id, r.capacity HAVING count(*) > r.capacity;
+```
