@@ -1,6 +1,33 @@
 # Tomato Live
 
-Order dispatch and live tracking backend built with Node.js 24, TypeScript, Fastify 5, PostgreSQL 17, Redis 7, and BullMQ.
+Order dispatch and live tracking backend built with Node.js 24, TypeScript, Fastify 5, PostgreSQL, Redis, and BullMQ.
+
+- **Live API:** https://tomato-production-05104510.up.railway.app
+- **Health check:** https://tomato-production-05104510.up.railway.app/health
+- **OpenAPI Docs:** https://tomato-production-05104510.up.railway.app/docs
+
+## Verified `--eval` Load Test (Live Deployment)
+
+300 orders over 2 minutes with 100 moving riders (capacity 2) and both SQL invariant checks returning zero rows:
+
+```json
+{
+  "mode": "eval",
+  "orders_total": 300,
+  "orders_delivered": 300,
+  "accept_conflicts_409": 0,
+  "time_to_assign_p50_ms": 1925,
+  "time_to_assign_p95_ms": 3145,
+  "error_count": 0,
+  "errors_sample": [],
+  "invariants": [
+    "expired_offers=0",
+    "pending_offers=0",
+    "ready_unassigned=0"
+  ],
+  "result": "PASS"
+}
+```
 
 ## Architecture
 
@@ -66,6 +93,7 @@ npm run migrate
 | `OFFER_TTL_SECONDS` | No | `30` | Pending offer expiry window |
 | `OFFLINE_THRESHOLD_SECONDS` | No | `60` | Rider silent cutoff for dispatch eligibility |
 | `REVOKE_OFFLINE_SECONDS` | No | `120` | Silent cutoff for revoking assigned un-picked-up orders |
+| `WORKER_CONCURRENCY` | No | `4` | Parallel dispatch jobs processed per worker instance |
 | `RATE_LIMIT_*_PER_MIN` | No | `30/300/10/10` | Per-minute limits for location, orders, support, login |
 
 ## SSE Tracking Channel
