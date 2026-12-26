@@ -9,18 +9,22 @@ export interface LlmClient {
   answer(question: string, systemPrompt: string, tools: readonly ReadOnlyTool[]): Promise<string>;
 }
 
+interface ToolCall {
+  id: string;
+  type: 'function';
+  function: {
+    name: string;
+    arguments: string;
+  };
+  extra_content?: Record<string, unknown>;
+}
+
 interface ChatMessage {
   role: 'system' | 'user' | 'assistant' | 'tool';
   content: string | null;
   tool_call_id?: string;
-  tool_calls?: Array<{
-    id: string;
-    type: 'function';
-    function: {
-      name: string;
-      arguments: string;
-    };
-  }>;
+  tool_calls?: ToolCall[];
+  extra_content?: Record<string, unknown>;
 }
 
 interface OpenAiResponse {
@@ -77,7 +81,8 @@ export class OpenAiLlmClient implements LlmClient {
       });
 
       if (!response.ok) {
-        throw new Error(`LLM request failed with status ${response.status}`);
+        const bodyText = await response.text().catch(() => '');
+        throw new Error(`LLM request failed with status ${response.status}: ${bodyText.slice(0, 300)}`);
       }
 
       const data = (await response.json()) as OpenAiResponse;
@@ -95,11 +100,15 @@ export class OpenAiLlmClient implements LlmClient {
         return text;
       }
 
-      messages.push({
+      const assistantMessage: ChatMessage = {
         role: 'assistant',
         content: message.content ?? null,
         tool_calls: toolCalls,
-      });
+      };
+      if (message.extra_content !== undefined) {
+        assistantMessage.extra_content = message.extra_content;
+      }
+      messages.push(assistantMessage);
 
       for (const call of toolCalls) {
         const tool = toolMap.get(call.function.name);

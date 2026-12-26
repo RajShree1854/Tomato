@@ -177,7 +177,7 @@ export class SupportService {
       {
         name: 'get_order',
         description: 'Get authoritative order status, payment status, ETA, and delay reason',
-        parameters: { type: 'object', properties: {}, additionalProperties: false },
+        parameters: { type: 'object', properties: {} },
         execute: async () => {
           const fresh = await this.orderReader.getForCustomer(order.id, customerId);
           if (!fresh) {
@@ -197,7 +197,7 @@ export class SupportService {
       {
         name: 'get_order_timeline',
         description: 'Get chronological order events for this customer order',
-        parameters: { type: 'object', properties: {}, additionalProperties: false },
+        parameters: { type: 'object', properties: {} },
         execute: async () => {
           const events = await this.orderReader.getTimeline(order.id, customerId);
           return events.map((event) => ({
@@ -210,7 +210,7 @@ export class SupportService {
       {
         name: 'get_rider_position',
         description: 'Get the latest known rider coordinates and timestamp if assigned',
-        parameters: { type: 'object', properties: {}, additionalProperties: false },
+        parameters: { type: 'object', properties: {} },
         execute: async () => {
           if (!order.rider_id) {
             return { assigned: false };
@@ -254,7 +254,9 @@ export class SupportService {
         delay,
         source: 'llm',
       };
-    } catch {
+    } catch (error) {
+      const reason = error instanceof Error ? error.message : String(error);
+      process.stderr.write(`${JSON.stringify({ level: 'warn', source: 'support-llm', msg: reason })}\n`);
       return {
         answer: fallbackAnswer,
         order_id: order.id,
